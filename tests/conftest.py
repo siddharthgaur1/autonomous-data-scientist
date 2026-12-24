@@ -29,7 +29,6 @@ from src.state.schema import (
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Point config at a throwaway directory and a fake key."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-real-key")
-    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/15")
     monkeypatch.setenv("DB_PATH", str(tmp_path / "runs.db"))
     monkeypatch.setenv("RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setenv("MAX_RUN_COST_USD", "1.0")

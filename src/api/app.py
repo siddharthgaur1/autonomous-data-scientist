@@ -5,9 +5,12 @@ is minutes of LLM calls and Optuna trials, and no sensible client holds a socket
 open for that. `POST /runs` returns immediately with a run_id; the dashboard polls
 `GET /runs/{id}`, which reads the same SQLite log the graph writes as it goes.
 
-`ponytail: threads, not a task queue.` A single API process is the documented
-ceiling — a run dies with the process and there's no cross-worker fan-out. Swap in
-Celery or arq if you need durability or more than one worker.
+A run survives a restart: on startup, whatever was still running continues from its
+first unfinished stage.
+
+`ponytail: threads, not a task queue.` Run exactly one API process. A second worker
+would take the first one's live runs for interrupted ones and repeat them. Swap in
+Celery or arq if you need more than one.
 """
 
 from __future__ import annotations
@@ -15,6 +18,8 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -23,11 +28,27 @@ from pydantic import BaseModel
 
 from ..config import get_settings
 from ..graph import qa
-from ..graph.runner import execute_run, prepare_run, resume_run
+from ..graph.runner import execute_run, prepare_run, recover_runs, resume_run
 from ..persistence.store import RunStore
 from ..state.schema import RunState, RunStatus
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Pick up the runs the last process left behind.
+
+    They are listed before the first request is served, so a run created from now
+    on can't be mistaken for one of them.
+    """
+    if run_ids := store().interrupted():
+        threading.Thread(
+            target=recover_runs, args=(run_ids,), kwargs={"store": store()}, daemon=True
+        ).start()
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Autonomous Data Scientist",
     description="Upload a CSV and a goal; get back a model, a deck, and answers.",
     version="1.0.0",

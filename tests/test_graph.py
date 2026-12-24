@@ -107,7 +107,7 @@ class TestFullRun:
         self, wired, monkeypatch, store, settings, tiny_csv
     ):
         _approve(monkeypatch)
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
 
         state = new_run_state("fullrun0001", "predict churn", str(tiny_csv))
         store.create_run(state)
@@ -130,7 +130,7 @@ class TestFullRun:
 
     def test_every_transition_is_persisted(self, wired, monkeypatch, store, tiny_csv):
         _approve(monkeypatch)
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
 
         state = new_run_state("fullrun0002", "predict churn", str(tiny_csv))
         store.create_run(state)
@@ -143,7 +143,7 @@ class TestFullRun:
 
     def test_run_is_replayable(self, wired, monkeypatch, store, tiny_csv):
         _approve(monkeypatch)
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
 
         state = new_run_state("fullrun0003", "predict churn", str(tiny_csv))
         store.create_run(state)
@@ -168,7 +168,7 @@ class TestEscalation:
                 confidence=0.2, reasoning="I cannot tell what is being asked",
             ),
         )
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
         state = new_run_state("escalate001", "do something clever", str(tiny_csv))
         store.create_run(state)
         final = graph.invoke(state, {"configurable": {"thread_id": "escalate001"}})
@@ -189,7 +189,7 @@ class TestEscalation:
                 concerns=["metrics look wrong"], reasoning="not comfortable",
             ),
         )
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
         state = new_run_state("escalate002", "predict churn", str(tiny_csv))
         store.create_run(state)
         final = graph.invoke(state, {"configurable": {"thread_id": "escalate002"}})
@@ -206,7 +206,7 @@ class TestFailure:
             raise RuntimeError("OpenAI is down")
 
         monkeypatch.setattr("src.agents.supervisor.call_structured", boom)
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
         state = new_run_state("failrun0001", "predict churn", str(tiny_csv))
         store.create_run(state)
         final = graph.invoke(state, {"configurable": {"thread_id": "failrun0001"}})
@@ -221,7 +221,7 @@ class TestFailure:
             raise CostCapExceeded("Run has spent $1.00 of its $1.00 LLM budget.")
 
         monkeypatch.setattr("src.agents.supervisor.call_structured", broke)
-        graph = build_graph(store=store, checkpointer=None)
+        graph = build_graph(store=store)
         state = new_run_state("failrun0002", "predict churn", str(tiny_csv))
         store.create_run(state)
         final = graph.invoke(state, {"configurable": {"thread_id": "failrun0002"}})

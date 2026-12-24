@@ -57,17 +57,17 @@ _AGENTS: dict[str, Callable[[RunState], RunState]] = {
 }
 
 
-def _merged(state: RunState, update: RunState) -> RunState:
+def merged(state: RunState, update: RunState) -> RunState:
     """Approximate what the graph will hold after this update, for persistence.
 
     The additive fields have to be merged by hand — a node returns only what it
     appended, so a naive `{**state, **update}` would truncate the log to the last
     node's messages.
     """
-    merged = {**state, **update}
+    combined = {**state, **update}
     for field in ("messages", "artifacts"):
-        merged[field] = list(state.get(field, [])) + list(update.get(field, []))
-    return merged  # type: ignore[return-value]
+        combined[field] = list(state.get(field, [])) + list(update.get(field, []))
+    return combined  # type: ignore[return-value]
 
 
 def _instrument(
@@ -104,7 +104,7 @@ def _instrument(
 
         if store is not None:
             try:
-                store.record_transition(_merged(state, update), stage=name)
+                store.record_transition(merged(state, update), stage=name)
             except Exception:  # noqa: BLE001, S110 - the audit log must never kill the run
                 pass
         return update
@@ -148,6 +148,25 @@ def _after_reviewer(state: RunState) -> str:
     return "done"
 
 
+def _routers() -> dict[str, Callable[[RunState], str]]:
+    """How each stage picks the next one. The graph and recovery both read this."""
+    routers = {
+        current: _continue_or_stop(following)
+        for current, following in zip(PIPELINE, PIPELINE[1:] + ["reviewer"])
+    }
+    return {"supervisor": _after_supervisor, "reviewer": _after_reviewer, **routers}
+
+
+def next_stage(completed: str, state: RunState) -> str:
+    """Where a run goes after `completed`, the last stage in its transition log.
+
+    Anything that isn't a routed stage ("created", "human_answered") means no
+    agent has run since the run was (re)started, so it begins at the Supervisor.
+    """
+    router = _routers().get(completed)
+    return router(state) if router else "supervisor"
+
+
 def _finalise(state: RunState) -> RunState:
     """Mark a run completed. Reached only when the Reviewer approved."""
     return RunState(
@@ -177,8 +196,12 @@ def _fail(state: RunState) -> RunState:
     )
 
 
-def build_graph(store: RunStore | None = None, checkpointer=None):
-    """Compile the run graph. `store` is optional so tests can skip persistence."""
+def build_graph(store: RunStore | None = None, entry: str = "supervisor"):
+    """Compile the run graph. `store` is optional so tests can skip persistence.
+
+    `entry` is the first node to run; recovery starts an interrupted run at the
+    stage it had not finished.
+    """
     builder = StateGraph(RunState)
 
     for name, fn in _AGENTS.items():
@@ -186,10 +209,11 @@ def build_graph(store: RunStore | None = None, checkpointer=None):
     builder.add_node("done", _instrument("done", _finalise, store))
     builder.add_node("fail", _instrument("fail", _fail, store))
 
-    builder.add_edge(START, "supervisor")
+    builder.add_edge(START, entry)
+    routers = _routers()
     builder.add_conditional_edges(
         "supervisor",
-        _after_supervisor,
+        routers["supervisor"],
         {"cleaning": "cleaning", "human_escalation": "human_escalation", "fail": "fail"},
     )
 
@@ -197,13 +221,13 @@ def build_graph(store: RunStore | None = None, checkpointer=None):
     for current, following in zip(PIPELINE, PIPELINE[1:] + ["reviewer"]):
         builder.add_conditional_edges(
             current,
-            _continue_or_stop(following),
+            routers[current],
             {following: following, "fail": "fail"},
         )
 
     builder.add_conditional_edges(
         "reviewer",
-        _after_reviewer,
+        routers["reviewer"],
         {
             **{stage: stage for stage in PIPELINE},
             "human_escalation": "human_escalation",
@@ -212,10 +236,10 @@ def build_graph(store: RunStore | None = None, checkpointer=None):
         },
     )
 
-    # Escalation is a pause, not a stage: the run stops here and the checkpointer
-    # holds the state until a human answers and the API resumes the thread.
+    # Escalation is a pause, not a stage: the run stops here and SQLite holds the
+    # state until a human answers and the API starts it again.
     builder.add_edge("human_escalation", END)
     builder.add_edge("done", END)
     builder.add_edge("fail", END)
 
-    return builder.compile(checkpointer=checkpointer)
+    return builder.compile()

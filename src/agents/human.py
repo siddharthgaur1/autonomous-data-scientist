@@ -1,9 +1,8 @@
 """Human escalation: stop and ask, rather than guess.
 
 This node does almost nothing, and that's the point. It marks the run as awaiting
-a human and leaves a specific question in state. LangGraph's checkpointer holds
-everything else, so answering resumes the run exactly where it paused instead of
-starting over.
+a human and leaves a specific question in state. Answering sends the run back to the
+Supervisor with the clarification added to the goal.
 
 The value is in what it *prevents*: a low-confidence run that would otherwise
 have invented a plausible answer and presented it with the same polish as a good
