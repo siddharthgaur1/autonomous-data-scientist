@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from ..config import get_settings
 from ..state.schema import Artifact, EvalMetrics, RunState, TaskType
 from ..tools import ml, plotting
 from ..tools.codegen import run_dir_for
@@ -62,8 +63,27 @@ def evaluation_agent(state: RunState) -> RunState:
     pipeline = ml.make_pipeline(split.X_train, estimator)
     pipeline.fit(split.X_train, split.y_train)
 
-    metrics = ml.evaluate(pipeline, split.X_test, split.y_test, task)
+    # A rare class needs a lower bar than 0.5. Chosen on the training split only.
+    threshold = None
+    if ml.is_classification(task):
+        threshold = ml.tune_threshold(
+            ml.make_pipeline(split.X_train, estimator), split.X_train, split.y_train,
+            get_settings().false_negative_cost,
+        )
+    model = pipeline if threshold is None else ml.with_threshold(pipeline, threshold)
+
+    metrics = ml.evaluate(model, split.X_test, split.y_test, task)
     metrics = {k: round(v, 4) for k, v in metrics.items()}
+    threshold_note = ""
+    if threshold is not None:
+        default = ml.evaluate(pipeline, split.X_test, split.y_test, task)
+        threshold_note = (
+            f"The positive class is rare, so the decision threshold was tuned on the "
+            f"training split to {threshold} instead of 0.5. Holdout recall "
+            f"{default['recall']:.4f} -> {metrics['recall']:.4f}, precision "
+            f"{default['precision']:.4f} -> {metrics['precision']:.4f}, f1 "
+            f"{default['f1']:.4f} -> {metrics['f1']:.4f}."
+        )
 
     interpretation = call_structured(
         state,
@@ -74,6 +94,7 @@ def evaluation_agent(state: RunState) -> RunState:
         f"Split: {split.description}\n"
         f"Holdout size: {len(split.X_test)} rows\n"
         f"Holdout metrics: {metrics}\n"
+        f"{threshold_note}\n"
         f"Target distribution: {split.y_train.describe().to_dict()}",
         Interpretation,
     )
@@ -105,7 +126,7 @@ def evaluation_agent(state: RunState) -> RunState:
         )
 
     model_path, card_path = save_model(
-        pipeline,
+        model,
         run_dir,
         task_type=task.value,
         target=target,
@@ -114,6 +135,7 @@ def evaluation_agent(state: RunState) -> RunState:
         training_data_path=state["raw_df_path"],
         best_params=params,
         reference_features=split.X_train,
+        decision_threshold=threshold,
     )
     artifacts += [
         Artifact(kind="model", path=relative_to_run(model_path, run_dir),
@@ -129,11 +151,15 @@ def evaluation_agent(state: RunState) -> RunState:
         log(NODE, "Exported model.pkl and model_card.json."),
     ]
 
+    if threshold_note:
+        messages.append(log(NODE, threshold_note))
+
     return RunState(
         eval_metrics=EvalMetrics(
             metrics=metrics,
             split=split.description,
             interpretation=interpretation.interpretation,
+            threshold_note=threshold_note,
         ),
         current_stage=NODE,
         messages=messages,

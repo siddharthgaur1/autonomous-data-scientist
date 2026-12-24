@@ -17,9 +17,9 @@ from typing import Any
 
 import joblib
 import pandas as pd
-from sklearn.pipeline import Pipeline
 
 from .drift import save_profile
+from .ml import inner_pipeline
 
 
 def data_hash(path: Path | str) -> str:
@@ -32,7 +32,7 @@ def data_hash(path: Path | str) -> str:
 
 
 def save_model(
-    pipeline: Pipeline,
+    pipeline: Any,
     run_dir: Path,
     *,
     task_type: str,
@@ -42,6 +42,7 @@ def save_model(
     training_data_path: Path | str,
     best_params: dict[str, Any] | None = None,
     reference_features: pd.DataFrame | None = None,
+    decision_threshold: float | None = None,
 ) -> tuple[Path, Path]:
     """Write `model.pkl` and `model_card.json`. Returns both paths.
 
@@ -62,19 +63,21 @@ def save_model(
         "features": features,
         "metrics": metrics,
         "best_params": best_params or {},
-        "estimator": type(pipeline.named_steps.get("model", pipeline)).__name__,
+        "estimator": type(inner_pipeline(pipeline).named_steps["model"]).__name__,
         "training_date": datetime.now(timezone.utc).isoformat(),
         "data_hash": data_hash(training_data_path),
         "sklearn_pipeline": True,
     }
+    if decision_threshold is not None:
+        card["decision_threshold"] = decision_threshold
     if reference_features is not None:
         card["reference_profile"] = save_profile(reference_features, run_dir).name
     card_path.write_text(json.dumps(card, indent=2, default=str), encoding="utf-8")
     return model_path, card_path
 
 
-def load_model(run_dir: Path) -> Pipeline:
-    """Load a run's fitted pipeline."""
+def load_model(run_dir: Path) -> Any:
+    """Load a run's fitted model: a pipeline, or one wrapped with a tuned threshold."""
     return joblib.load(Path(run_dir) / "model.pkl")
 
 

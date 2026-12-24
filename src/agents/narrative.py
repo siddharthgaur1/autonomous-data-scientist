@@ -98,6 +98,7 @@ def _fact_sheet(state: RunState) -> str:
             "",
             f"Holdout split: {evaluation.split}",
             f"Holdout metrics: {evaluation.metrics}",
+            *([evaluation.threshold_note] if evaluation.threshold_note else []),
             f"Interpretation: {evaluation.interpretation}",
         ]
 
