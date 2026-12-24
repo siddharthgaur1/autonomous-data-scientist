@@ -7,6 +7,8 @@ leave the already-bound name untouched and quietly hit the real API.
 
 from __future__ import annotations
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from src.agents.evaluation import evaluation_agent
@@ -219,6 +221,33 @@ class TestEvaluation:
 
         assert load_card(run_dir)["reference_profile"] == "reference_profile.json"
         assert set(load_profile(run_dir)["features"]) == set(load_card(run_dir)["features"])
+
+    def test_a_rare_class_ships_with_a_tuned_threshold(
+        self, completed_state, monkeypatch, settings, tmp_path
+    ):
+        from src.agents.evaluation import Interpretation
+        from src.tools.model_io import load_card, load_model
+
+        rng = np.random.default_rng(0)
+        y = (rng.random(400) < 0.15).astype(int)
+        path = tmp_path / "rare.csv"
+        pd.DataFrame({"signal": rng.normal(0, 1, 400) + y, "churned": y}).to_csv(path, index=False)
+        state = dict(completed_state)
+        state["clean_df_path"] = str(path)
+        state["chosen_model"] = "LogisticRegression"
+        state["tuning_results"] = None
+        monkeypatch.setattr(
+            "src.agents.evaluation.call_structured",
+            fake_structured(Interpretation(interpretation="ok")),
+        )
+        update = evaluation_agent(state)  # type: ignore[arg-type]
+
+        run_dir = settings.run_dir(state["run_id"])
+        card = load_card(run_dir)
+        assert card["decision_threshold"] < 0.5
+        assert card["estimator"] == "LogisticRegression"
+        assert load_model(run_dir).threshold == card["decision_threshold"]
+        assert "instead of 0.5" in update["eval_metrics"].threshold_note
 
     def test_baseline_ships_when_tuning_made_things_worse(
         self, completed_state, monkeypatch, settings

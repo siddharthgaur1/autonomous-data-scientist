@@ -3,8 +3,9 @@
 Leakage is the failure mode that matters here. A model that gets `total_charges`
 to predict churn when `total_charges` is computed from tenure is not a model, it's
 a lookup — and it scores beautifully right up until production. So the prompt
-names leakage explicitly, and a deterministic check afterwards drops any feature
-that correlates with the target above 0.98 regardless of what the LLM claimed.
+names leakage explicitly, and two deterministic checks afterwards drop features
+regardless of what the LLM claimed: one for columns that correlate with the target
+above 0.98, one for columns that predict it almost perfectly on their own.
 """
 
 from __future__ import annotations
@@ -12,7 +13,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..state.schema import EngineeredFeature, RunState
+from ..state.schema import EngineeredFeature, RunState, TaskType
+from ..tools import ml
 from ..tools.codegen import generate_and_run, run_dir_for
 from .common import describe_frame, load_active_df, log
 
@@ -22,6 +24,14 @@ NODE = "features"
 #: Genuine predictors essentially never reach it on real data; derived copies of
 #: the target always do.
 LEAKAGE_THRESHOLD = 0.98
+
+#: A column that reaches this cross-validated score alone is treated as leakage.
+#: On scikit-learn's bundled data sets the best honest column scores 0.984 (iris
+#: petal width); a column that encodes the target scores 1.0.
+SOLO_THRESHOLD = 0.995
+
+#: Rows used to score each column. Plenty to tell 0.98 from 1.0.
+SOLO_MAX_ROWS = 5000
 
 _TASK = """Engineer features for this modelling task.
 
@@ -53,6 +63,28 @@ def _leaky_columns(df: pd.DataFrame, target: str) -> list[str]:
         return []
     corr = numeric.corr(numeric_only=True)[target].drop(labels=[target], errors="ignore")
     return [str(c) for c in corr[corr.abs() > LEAKAGE_THRESHOLD].dropna().index]
+
+
+def _solo_predictors(df: pd.DataFrame, target: str, task: TaskType) -> dict[str, float]:
+    """Columns that predict the target almost perfectly by themselves.
+
+    Catches what correlation cannot: a category that encodes the target, a group key
+    whose rows all share one outcome, a numeric code with no linear trend. Scores are
+    cross-validated, so a unique ID, which only memorises, is not flagged.
+
+    Skipped for timeseries, where yesterday's value honestly predicts today's.
+    """
+    if task not in (TaskType.CLASSIFICATION, TaskType.REGRESSION):
+        return {}
+    data = df.dropna(subset=[target])
+    if len(data) > SOLO_MAX_ROWS:
+        data = data.sample(SOLO_MAX_ROWS, random_state=42)
+    scores = {
+        str(col): ml.solo_score(data[col], data[target], task)
+        for col in data.columns
+        if col != target
+    }
+    return {col: score for col, score in scores.items() if score > SOLO_THRESHOLD}
 
 
 def features_agent(state: RunState) -> RunState:
@@ -103,20 +135,29 @@ def features_agent(state: RunState) -> RunState:
         )
         return RunState(current_stage=NODE, messages=messages)
 
-    leaky = _leaky_columns(featured, target)
+    leaky = {
+        col: f"|correlation| with '{target}' exceeded {LEAKAGE_THRESHOLD}, "
+             "which means it encodes the answer."
+        for col in _leaky_columns(featured, target)
+    }
+    task = TaskType(state.get("task_type") or TaskType.UNKNOWN)
+    for col, score in _solo_predictors(featured.drop(columns=list(leaky)), target, task).items():
+        leaky[col] = (
+            f"On its own it predicts '{target}' with a cross-validated "
+            f"{ml.primary_metric(task)} of {score:.3f}, which means it encodes the answer."
+        )
     if leaky:
-        featured = featured.drop(columns=leaky)
+        featured = featured.drop(columns=list(leaky))
         featured.to_csv(featured_path, index=False)
-        for col in leaky:
+        for col, reason in leaky.items():
+            # The LLM may have listed it as kept.
+            features = [f for f in features if f.name != col]
             features.append(
                 EngineeredFeature(
                     name=col,
                     reasoning="Flagged by the automatic leakage check.",
                     kept=False,
-                    drop_reason=(
-                        f"|correlation| with '{target}' exceeded "
-                        f"{LEAKAGE_THRESHOLD}, which means it encodes the answer."
-                    ),
+                    drop_reason=reason,
                 )
             )
         messages.append(

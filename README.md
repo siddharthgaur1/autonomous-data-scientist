@@ -208,6 +208,7 @@ checkpointer and still reaches an answer. So the minimum to run is a single key.
 | `REDIS_URL` | No | `redis://localhost:6379/0` | Optional; run degrades gracefully without it. |
 | `DB_PATH` | No | `data/runs.db` | — |
 | `MAX_RUN_COST_USD` | No | `2.0` | Hard per-run spend cap (unknown models priced at $0). |
+| `FALSE_NEGATIVE_COST` | No | `0` | Cost of missing a rare positive, in false alarms. `0` tunes the threshold for F1. |
 
 ---
 
@@ -334,7 +335,7 @@ cap holds in production and degrades on a Windows dev box.
 
 ### How leakage is prevented
 
-Leakage is the failure that *looks like success*, so it's defended four times:
+Leakage is the failure that *looks like success*, so it's defended five times:
 
 1. **Preprocessing lives inside the sklearn Pipeline**, so imputation and scaling
    are fitted on the training fold only — never across the split.
@@ -349,6 +350,12 @@ Leakage is the failure that *looks like success*, so it's defended four times:
    target**, regardless of what the LLM claimed about it. There's a test where the
    model proudly builds a copy of the target and calls it "very predictive!" — the
    check catches it anyway.
+5. **Each column is scored on its own**, by cross-validation, and dropped if it
+   predicts the target almost perfectly (above 0.995). That catches what
+   correlation misses: a category that encodes the target, a household key whose
+   rows all share one outcome, a numeric code with no linear trend. The best honest
+   column in scikit-learn's bundled data sets scores 0.984. Skipped for timeseries,
+   where yesterday's value honestly predicts today's.
 
 And the Reviewer treats a *too-good* score as a **red flag, not a triumph**:
 `roc_auc > 0.999` on real data means leakage far more often than brilliance. If the
@@ -426,9 +433,23 @@ num__satisfaction_score             0.3029
 ```
 
 Month-to-month contracts dominate — which is the relationship the generator
-actually encoded, so the pipeline recovered the true signal. The fix is threshold
-tuning or class weighting, which is exactly the "what I'd do next" the Evaluation
-agent is prompted to surface. **Three notes on honesty:** (1) tuning gained +0.0013,
+actually encoded, so the pipeline recovered the true signal.
+
+**The Evaluation agent now acts on that.** When the positive class is under 35% of the
+rows, it picks the decision threshold on out-of-fold training predictions instead of
+using 0.5. Same model, same 160 holdout rows, 30 of them churners:
+
+| Threshold | accuracy | precision | recall | f1 | roc_auc |
+|---|---|---|---|---|---|
+| 0.5 | 0.825 | 0.750 | 0.100 | 0.176 | 0.774 |
+| 0.25 (tuned) | 0.744 | 0.366 | **0.500** | **0.423** | 0.774 |
+
+It finds 15 of the 30 churners instead of 3, and raises 26 false alarms instead of 1.
+Accuracy falls, which is the trade. If a missed churner costs you more than a false
+alarm, say so with `FALSE_NEGATIVE_COST`. The threshold is saved in the exported model
+and its card.
+
+**Three notes on honesty:** (1) tuning gained +0.0013,
 which is noise — reported as-is rather than dressed up; (2) the data is synthetic,
 so these numbers demonstrate the pipeline, not a real churn model; (3) these
 metrics come from a real training run, but the LLM-authored steps were stubbed
@@ -465,15 +486,15 @@ The known gaps:
    restart mid-run loses it (the audit log survives; the run doesn't resume). The
    first real change is Celery/arq and a worker per run. Marked in the code with
    `ponytail: threads, not a task queue`.
-2. **Class imbalance is diagnosed but not fixed.** The run above found the recall
-   problem and said so; it should *act* — class weights, threshold tuning against a
-   business cost, or SMOTE — and pick the threshold rather than defaulting to 0.5.
+2. **Imbalance is handled by threshold only, and only for two classes.** There is no
+   class weighting or resampling, and a rare class among three or more is left alone.
 3. **The sandbox is a subprocess, not a container.** Right defence for LLM-written
    pandas, insufficient for genuinely hostile input. gVisor or a per-run container
    with no network namespace would be the real boundary.
-4. **The leakage check is correlation-only.** It catches a copied target; it won't
-   catch a categorical that encodes the target, or leakage via a group key. Mutual
-   information + a target-encoding audit would go further.
+4. **The split ignores groups.** If one customer has several rows, they can land on
+   both sides of the split, and nothing warns you. The leakage audit only sees a
+   group key that decides the target, and it scores columns one at a time, so two
+   columns that leak together pass.
 5. **Drift is checked on demand, not watched.** Each export ships a reference
    profile and `python -m src.tools.drift` scores new data against it (see above),
    but nothing schedules that check or alerts on it, and PSI is per-feature — it

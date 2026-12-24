@@ -111,6 +111,7 @@ class EvalMetrics(BaseModel):
     metrics: dict[str, float] = Field(default_factory=dict)
     split: str = ""
     interpretation: str = ""
+    threshold_note: str = ""
 
 
 class TokenUsage(BaseModel):

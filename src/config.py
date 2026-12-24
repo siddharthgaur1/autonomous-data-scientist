@@ -51,6 +51,12 @@ class Settings(BaseSettings):
         default=0.6, description="Below this, the run escalates to a human."
     )
 
+    false_negative_cost: float = Field(
+        default=0.0,
+        ge=0,
+        description="Cost of missing a rare positive, in false alarms. 0 = maximise F1.",
+    )
+
     @field_validator("openai_api_key")
     @classmethod
     def _non_empty(cls, v: str) -> str:
