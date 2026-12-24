@@ -459,7 +459,7 @@ run was not.
 ## Tests
 
 ```bash
-pytest tests/ -v      #  passing
+pytest tests/ -v      # 101 passing
 ```
 
 No test touches the OpenAI API — every LLM boundary is mocked, and `conftest.py`
