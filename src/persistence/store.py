@@ -122,6 +122,15 @@ class RunStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def interrupted(self) -> list[str]:
+        """Runs still marked running, oldest first. Only meaningful at startup."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT run_id FROM runs WHERE status = ? ORDER BY created_at",
+                (RunStatus.RUNNING.value,),
+            ).fetchall()
+        return [r["run_id"] for r in rows]
+
     def history(self, run_id: str) -> list[tuple[int, str, str]]:
         """The (seq, stage, at) audit trail for a run, in order."""
         with self._conn() as c:

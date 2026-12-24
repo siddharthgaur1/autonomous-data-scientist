@@ -87,10 +87,10 @@ It is a first-draft analyst, not a replacement for one. See
                     │   └─────────────────────────────────┘
                     └───────────┬─────────────────────────┘
                                 │ every transition
-                    ┌───────────▼──────────┐   ┌──────────────┐
-                    │  SQLite: run history │   │ Redis:       │
-                    │  (append-only audit) │   │ checkpoints  │
-                    └──────────────────────┘   └──────────────┘
+                    ┌───────────▼──────────┐
+                    │  SQLite: run history │  after a restart, runs
+                    │  (append-only audit) │  continue from here
+                    └──────────────────────┘
                                 │
                     ┌───────────▼──────────┐
                     │  Q&A graph           │  reads persisted state
@@ -142,8 +142,9 @@ flowchart TD
     human_escalation & done & fail --> END([end])
 ```
 
-`human_escalation → end` is a pause, not a finish: the checkpointer holds the
-state until the API resumes the thread. The revise edge is wired to all eight
+`human_escalation → end` is a pause, not a finish: SQLite holds the state until
+someone answers, and the run then goes back to the Supervisor with the answer added
+to its goal. The revise edge is wired to all eight
 pipeline stages, but the Reviewer only ever names seven — `eda` is wired and
 never chosen (`VALID_STAGES`, `src/agents/reviewer.py:56`).
 
@@ -162,9 +163,8 @@ never chosen (`VALID_STAGES`, `src/agents/reviewer.py:56`).
 | **python-pptx** | Reports | The deliverable stakeholders actually open. |
 | **FastAPI** | API | Async, typed, free OpenAPI docs at `/docs`. |
 | **Streamlit** | Dashboard | The live agent view is ~200 lines. A React SPA here would be more code than the agents. |
-| **Redis** | Checkpoints | LangGraph's checkpointer — what lets a human answer a question and resume the run *where it paused* rather than from the top. |
-| **SQLite** | Run history | Append-only transition log. One file, zero ops, fully replayable. A run store is not a workload that needs Postgres. |
-| **Docker Compose** | Deployment | Three services, one command. Also where the sandbox's memory cap is real (rlimits are POSIX-only). |
+| **SQLite** | Run history and recovery | Append-only transition log with the full state after every stage. One file, zero ops, fully replayable, and enough to continue a run after a crash. A run store is not a workload that needs Postgres. |
+| **Docker Compose** | Deployment | Two services, one command. Also where the sandbox's memory cap is real (rlimits are POSIX-only). |
 
 ---
 
@@ -196,8 +196,7 @@ REASONING_MODEL=qwen2.5:7b
 CHEAP_MODEL=qwen2.5:7b
 ```
 
-Redis is optional — if it is unreachable the run degrades to an in-memory
-checkpointer and still reaches an answer. So the minimum to run is a single key.
+Everything else has a default, so the minimum to run is a single key.
 
 | Variable | Required | Default | How to get it free |
 | --- | --- | --- | --- |
@@ -205,7 +204,6 @@ checkpointer and still reaches an answer. So the minimum to run is a single key.
 | `OPENAI_BASE_URL` | No | `""` (OpenAI) | Set to the Groq/OpenRouter/Ollama URL above to avoid paid usage. |
 | `REASONING_MODEL` | No | `gpt-4o` | Free-tier model name for your provider. |
 | `CHEAP_MODEL` | No | `gpt-4o-mini` | Cheaper model for mechanical sub-tasks. |
-| `REDIS_URL` | No | `redis://localhost:6379/0` | Optional; run degrades gracefully without it. |
 | `DB_PATH` | No | `data/runs.db` | — |
 | `MAX_RUN_COST_USD` | No | `2.0` | Hard per-run spend cap (unknown models priced at $0). |
 | `FALSE_NEGATIVE_COST` | No | `0` | Cost of missing a rare positive, in false alarms. `0` tunes the threshold for F1. |
@@ -239,7 +237,6 @@ uvicorn src.api.app:app --reload                     # terminal 1
 API_BASE_URL=http://localhost:8000 streamlit run dashboard/app.py   # terminal 2
 ```
 
-Redis is optional locally — without it you lose mid-run resume, not the audit log.
 </details>
 
 ## Try it on a sample dataset
@@ -390,8 +387,8 @@ Reviewer sees the flag. It's deliberately loose — it's there to catch an inven
 A low-confidence run that guesses is worse than one that stops, because it arrives
 with the same polish as a good one and nobody checks. So confidence is explicit and
 a run below the threshold pauses with a **specific** question ("Which column should
-I predict? Available: …"), holds its state in the checkpointer, and resumes where it
-paused when answered. The dashboard renders this as a first-class state, not an error.
+I predict? Available: …"), keeps its state, and carries on with
+the answer once you give it. The dashboard renders this as a first-class state, not an error.
 
 ---
 
@@ -459,7 +456,7 @@ run was not.
 ## Tests
 
 ```bash
-pytest tests/ -v      # 101 passing
+pytest tests/ -v      # 117 passing
 ```
 
 No test touches the OpenAI API — every LLM boundary is mocked, and `conftest.py`
@@ -482,10 +479,12 @@ narrative generation is constrained to cite only numbers already in state,
 but that constraint is enforced by prompt design, not a separate verifier.
 The known gaps:
 
-1. **Runs die with the API process.** Background threads, not a task queue — a
-   restart mid-run loses it (the audit log survives; the run doesn't resume). The
-   first real change is Celery/arq and a worker per run. Marked in the code with
-   `ponytail: threads, not a task queue`.
+1. **One API process only.** Runs use background threads, not a task queue. They
+   survive a restart: the API continues each one from its first unfinished stage, and
+   gives up on a stage that takes the server down four times in a row. But two API
+   workers would repeat each other's runs, and LLM spend from the interrupted stage
+   is not counted towards the cost cap. More than one worker needs Celery or arq.
+   Marked in the code with `ponytail: threads, not a task queue`.
 2. **Imbalance is handled by threshold only, and only for two classes.** There is no
    class weighting or resampling, and a rare class among three or more is left alone.
 3. **The sandbox is a subprocess, not a container.** Right defence for LLM-written

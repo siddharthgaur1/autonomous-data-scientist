@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Runs survive a restart (#1): on startup the API continues every interrupted run from its first unfinished stage, using the state already saved in SQLite. A stage that takes the server down four times in a row fails the run instead of looping.
+- Removed Redis. The checkpointer was written to but never resumed from: an answered run always restarted from the Supervisor. Existing `REDIS_URL` settings are ignored.
+- Fixed: answering an escalated run replaced its message log or, with Redis running, listed its artifacts twice.
 - Rare positive class (#2): the decision threshold is tuned on out-of-fold training predictions, for F1 or for `FALSE_NEGATIVE_COST`, and saved with the model. On the sample churn data, holdout recall goes from 0.10 to 0.50 and precision from 0.75 to 0.37.
 - Leakage audit (#3): each column is scored alone by cross-validation and dropped above 0.995. The correlation check never ran on text targets such as "Yes"/"No"; this one does.
 - Fixed: precision, recall and F1 failed on two-class text targets.

@@ -1,24 +1,30 @@
-"""Start and resume runs.
+"""Start, resume and recover runs.
 
-The checkpointer is opened per invocation rather than held open for the process's
-lifetime: a run is a single `invoke`, and a long-lived Redis connection parked in
-a module global is a reconnect bug waiting for the first network blip.
-
-Redis being unavailable degrades the run rather than blocking it — SQLite still
-has the full transition log, so you lose mid-run resume, not the audit trail.
+SQLite is the only record of a run. Every stage writes the full state to the
+transition log before the next one starts, so after a crash the log says which
+stage finished last and what it left behind. That is all recovery needs.
 """
 
 from __future__ import annotations
 
+import logging
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
 from pathlib import Path
 
 from ..config import get_settings
 from ..persistence.store import RunStore
-from ..state.schema import RunState, RunStatus, new_run_state
-from .build import build_graph
+from ..state.schema import AgentMessage, RunState, RunStatus, new_run_state
+from .build import build_graph, merged, next_stage
+
+logger = logging.getLogger(__name__)
+
+#: Transition-log marker written each time a run is picked up after a restart.
+RECOVERED = "recovered"
+
+#: Restarts allowed without one stage finishing in between. A stage that kills the
+#: process (out of memory, say) would otherwise crash the API again on every boot.
+MAX_RECOVERIES = 3
 
 
 def new_run_id() -> str:
@@ -26,25 +32,12 @@ def new_run_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-@contextmanager
-def _checkpointer() -> Iterator[object | None]:
-    """Yield a Redis checkpointer, or None if Redis isn't reachable."""
-    try:
-        from langgraph.checkpoint.redis import RedisSaver
-    except ImportError:
-        yield None
-        return
-
-    try:
-        with RedisSaver.from_conn_string(get_settings().redis_url) as saver:
-            saver.setup()
-            yield saver
-    except Exception:  # noqa: BLE001 - Redis is a convenience here, not a dependency
-        yield None
-
-
-def _config(run_id: str) -> dict:
-    return {"configurable": {"thread_id": run_id}, "recursion_limit": 50}
+def _invoke(state: RunState, store: RunStore, entry: str = "supervisor") -> RunState:
+    """Run the graph from `entry` until it finishes, fails, or pauses for a human."""
+    graph = build_graph(store=store, entry=entry)
+    final = graph.invoke(state, {"recursion_limit": 50})
+    store.record_transition(final, stage="final")
+    return final
 
 
 def prepare_run(
@@ -74,15 +67,7 @@ def prepare_run(
 
 def execute_run(state: RunState, store: RunStore | None = None) -> RunState:
     """Run the graph over a prepared run to completion (or to a human pause)."""
-    store = store or RunStore(get_settings().db_path)
-    run_id = state["run_id"]
-
-    with _checkpointer() as saver:
-        graph = build_graph(store=store, checkpointer=saver)
-        final = graph.invoke(state, _config(run_id))
-
-    store.record_transition(final, stage="final")
-    return final
+    return _invoke(state, store or RunStore(get_settings().db_path))
 
 
 def start_run(
@@ -96,9 +81,8 @@ def start_run(
 def resume_run(run_id: str, human_answer: str, store: RunStore | None = None) -> RunState:
     """Answer a paused run's question and let it continue.
 
-    Without a checkpointer the graph can't resume mid-thread, so the run restarts
-    from the Supervisor with the clarification folded into the goal. Slower, but
-    it still reaches an answer rather than dead-ending on a Redis outage.
+    It goes back to the Supervisor, with the answer folded into the goal: an answer
+    can change the target or the task type, and everything after depends on those.
     """
     settings = get_settings()
     store = store or RunStore(settings.db_path)
@@ -112,12 +96,56 @@ def resume_run(run_id: str, human_answer: str, store: RunStore | None = None) ->
     from ..agents.human import resume_after_human
 
     state["human_answer"] = human_answer
-    state.update(resume_after_human(state))  # type: ignore[arg-type]
+    state = merged(state, resume_after_human(state))
     store.record_transition(state, stage="human_answered")
 
-    with _checkpointer() as saver:
-        graph = build_graph(store=store, checkpointer=saver)
-        final = graph.invoke(state, _config(run_id))
+    return _invoke(state, store)
 
-    store.record_transition(final, stage="final")
-    return final
+
+def recover_run(run_id: str, store: RunStore | None = None) -> RunState:
+    """Continue a run whose process died, from the first stage it had not finished.
+
+    The interrupted stage starts over; finished ones do not. Stages read their
+    input from the state and overwrite their own files, so repeating one is safe.
+    """
+    store = store or RunStore(get_settings().db_path)
+    state = store.get_run(run_id)
+    if state is None:
+        raise KeyError(f"Unknown run: {run_id}")
+    if state.get("status") != RunStatus.RUNNING:
+        raise ValueError(f"Run {run_id} is not interrupted (status: {state['status']}).")
+
+    stages = [stage for _, stage, _ in store.history(run_id)]
+    attempts = 0
+    while stages and stages[-1] == RECOVERED:
+        stages.pop()
+        attempts += 1
+    entry = next_stage(stages[-1] if stages else "created", state)
+
+    if attempts >= MAX_RECOVERIES:
+        error = (f"The server stopped {attempts + 1} times while running '{entry}'. "
+                 "Giving up instead of trying it again.")
+        state = merged(state, RunState(
+            status=RunStatus.FAILED,
+            error=error,
+            messages=[AgentMessage(agent="graph", content=error, level="error")],
+        ))
+        store.record_transition(state, stage="fail")
+        return state
+
+    state = merged(state, RunState(messages=[AgentMessage(
+        agent="graph",
+        content=f"The server restarted. Continuing from '{entry}'.",
+        level="warning",
+    )]))
+    store.record_transition(state, stage=RECOVERED)
+    return _invoke(state, store, entry)
+
+
+def recover_runs(run_ids: Iterable[str], store: RunStore | None = None) -> None:
+    """Recover runs one at a time, so a restart doesn't start them all at once."""
+    for run_id in run_ids:
+        try:
+            recover_run(run_id, store)
+        except Exception:
+            logger.exception("Could not recover run %s", run_id)
