@@ -10,6 +10,10 @@
 > [Real metrics from an actual run](#real-metrics-from-an-actual-run) are from a
 > real local run, not invented.
 
+![Dashboard at the start of a churn run, showing the ten stages the agents go through](docs/dashboard.png)
+
+<sub>The dashboard a few seconds into a run on `sample_data/customer_churn.csv`.</sub>
+
 ![Churn rate by contract type in the committed sample dataset](docs/churn-by-contract.png)
 
 <sub>The input, not the output: churn rate per contract type in the committed `sample_data/customer_churn.csv` after dropping duplicates and folding casings — the signal the pipeline is expected to recover. Regenerate with `python scripts/make_readme_chart.py`.</sub>

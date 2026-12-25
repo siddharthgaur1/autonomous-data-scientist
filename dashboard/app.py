@@ -29,7 +29,7 @@ STAGES = [
     ("reviewer", "Reviewing"),
 ]
 
-st.set_page_config(page_title="Autonomous Data Scientist", page_icon="🧪", layout="wide")
+st.set_page_config(page_title="Autonomous Data Scientist", page_icon=":material/science:", layout="wide")
 
 
 def api_get(path: str, **kwargs):
@@ -70,20 +70,20 @@ def render_progress(run: dict) -> None:
     fraction = 1.0 if completed else len(done_stages) / (len(STAGES) + 1)
     st.progress(fraction)
 
-    columns = st.columns(len(STAGES))
+    half = len(STAGES) // 2  # one row of ten breaks the labels mid-word
+    columns = st.columns(half) + st.columns(half)
     for column, (name, label) in zip(columns, STAGES):
         if completed or name in done_stages[:-1]:
-            column.markdown(f"✅ **{label}**")
+            column.markdown(f":green[:material/check_circle:]  \n{label}")
         elif name == current:
-            column.markdown(f"⏳ **{label}**")
+            column.markdown(f":yellow[:material/pending:]  \n**{label}**")
         else:
-            column.markdown(f"<span style='color:#898781'>{label}</span>",
-                            unsafe_allow_html=True)
+            column.markdown(f":gray[:material/circle:]  \n:gray[{label}]")
 
 
 def render_escalation(run: dict) -> None:
     """The agent stopped and wants a human. Make that unmissable."""
-    st.warning("This run paused and needs your input rather than guessing.", icon="🙋")
+    st.warning("This run paused and needs your input rather than guessing.", icon=":material/front_hand:")
     st.markdown(f"**The agent asks:**\n\n{run.get('human_question')}")
     with st.form("escalation"):
         answer = st.text_area("Your answer", height=100)
@@ -110,7 +110,7 @@ def render_results(run: dict) -> None:
         st.subheader("How well it works")
         columns = st.columns(min(len(metrics), 5))
         for column, (name, value) in zip(columns, metrics.items()):
-            column.metric(name, f"{value:.4f}")
+            column.metric(name, f"{value:.4f}", border=True)
         if evaluation.get("split"):
             st.caption(evaluation["split"])
         if evaluation.get("interpretation"):
@@ -176,9 +176,9 @@ def render_results(run: dict) -> None:
     st.subheader("Downloads")
     columns = st.columns(3)
     for column, kind, label, filename in [
-        (columns[0], "report", "📊 Download report (.pptx)", "report.pptx"),
-        (columns[1], "model", "🧠 Download model (.pkl)", "model.pkl"),
-        (columns[2], "model_card", "📇 Download model card (.json)", "model_card.json"),
+        (columns[0], "report", ":material/slideshow: Report (.pptx)", "report.pptx"),
+        (columns[1], "model", ":material/deployed_code: Model (.pkl)", "model.pkl"),
+        (columns[2], "model_card", ":material/description: Model card (.json)", "model_card.json"),
     ]:
         artifact = next((a for a in run.get("artifacts", []) if a["kind"] == kind), None)
         if not artifact:
@@ -229,7 +229,7 @@ def render_chat(run: dict) -> None:
 def render_log(run: dict) -> None:
     with st.expander("Agent log"):
         for message in run.get("messages", []):
-            icon = {"info": "·", "warning": "⚠️", "error": "❌"}.get(message["level"], "·")
+            icon = {"info": "·", "warning": "!", "error": "x"}.get(message["level"], "·")
             st.text(f"{icon} [{message['agent']}] {message['content']}")
     usage = run.get("token_usage") or {}
     if usage:
@@ -239,8 +239,10 @@ def render_log(run: dict) -> None:
 
 # --- Page ---
 
-st.title("🧪 Autonomous Data Scientist")
-st.caption("Upload a CSV, state a goal in plain English, get a model and a deck.")
+# the theme's teal is bright, so its button needs dark text
+st.html("<style>[data-testid=stBaseButton-primary] { color: #07090C; }</style>")
+st.title("Autonomous data scientist")
+st.markdown("Give it a CSV and a goal in plain English. It cleans the data, compares models, and hands back a model and a slide deck.")
 
 with st.sidebar:
     st.header("New run")
@@ -287,9 +289,9 @@ if not run:
 
 st.subheader(run["user_goal"])
 left, mid, right = st.columns(3)
-left.metric("Status", run["status"])
-mid.metric("Task", str(run.get("task_type") or "—"))
-right.metric("Confidence", f"{(run.get('confidence') or 0):.0%}")
+left.metric("Status", run["status"].replace("_", " "), border=True)
+mid.metric("Task", str(run.get("task_type") or "—"), border=True)
+right.metric("Confidence", f"{(run.get('confidence') or 0):.0%}", border=True)
 
 render_progress(run)
 
